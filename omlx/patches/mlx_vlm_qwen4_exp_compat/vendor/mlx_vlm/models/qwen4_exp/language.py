@@ -3401,6 +3401,14 @@ _PLE_REARM_MIN_INTERVAL_SECONDS = 60.0
 class _SafeTensorMMap:
     """Read selected dense or affine-packed rows without resident weights."""
 
+    _ROW_DTYPES = {
+        "BF16": np.dtype("<u2"),
+        "F16": np.dtype("<f2"),
+        "F32": np.dtype("<f4"),
+        "U32": np.dtype("<u4"),
+        "F8_E4M3": np.dtype("u1"),
+    }
+
     def __init__(self, path: Path):
         _ple_require_owner()
         self._owner_pid = os.getpid()
@@ -3447,7 +3455,7 @@ class _SafeTensorMMap:
         with self._resource_lock:
             if self._mapping is None or self._file is None:
                 raise RuntimeError("SSD-backed Qwen4 PLE reader is closed")
-            return self._rows_np_owned(key, rows)
+            return self._rows_np_owned(self._row_layout(key), rows)
 
     def affine_rows_np(self, keys, rows):
         """Copy one shard's three affine families after one page-read batch."""
@@ -3457,44 +3465,45 @@ class _SafeTensorMMap:
                 raise RuntimeError("SSD-backed Qwen4 PLE reader is closed")
             bitmap = self._seen_pages
             seen = np.frombuffer(bitmap, dtype=np.uint8)
-            family_pages = []
-            for key in keys:
-                entry = self._header[key]
-                start, end = entry["data_offsets"]
-                row_bytes = (end - start) // entry["shape"][0]
-                family_pages.append(self._row_pages(rows, self._data_start + start, row_bytes))
+            layouts = [self._row_layout(key) for key in keys]
+            family_pages = [
+                self._row_pages(rows, offset, row_bytes)
+                for _, _, _, offset, row_bytes in layouts
+            ]
             pages = np.unique(np.concatenate(family_pages))
             fresh = pages[seen[pages] == 0]
             if fresh.size:
                 self._touch_pages(fresh)
 
             copies = []
-            for key, pages in zip(keys, family_pages):
+            for layout, pages in zip(layouts, family_pages):
                 # A slow warm copy can rearm the bitmap between families.
                 fully_seen = None
                 if self._seen_pages is bitmap:
                     fully_seen = bool(seen[pages].all())
                     seen[pages] = 1
-                copies.append(self._rows_np_owned(key, rows, fully_seen))
+                copies.append(self._rows_np_owned(layout, rows, fully_seen))
             return copies
 
-    def _rows_np_owned(self, key, rows, fully_seen=None):
+    def _row_layout(self, key):
         entry = self._header[key]
         shape = tuple(entry["shape"])
         start, end = entry["data_offsets"]
         dtype = entry["dtype"]
-        dtype_info = {
-            "BF16": (np.dtype("<u2"), 2),
-            "F16": (np.dtype("<f2"), 2),
-            "F32": (np.dtype("<f4"), 4),
-            "U32": (np.dtype("<u4"), 4),
-            "F8_E4M3": (np.dtype("u1"), 1),
-        }.get(dtype)
-        if dtype_info is None:
+        np_dtype = self._ROW_DTYPES.get(dtype)
+        if np_dtype is None:
             raise TypeError(f"SSD-backed Qwen4 PLE does not support {dtype}")
-        np_dtype, item_size = dtype_info
-        if len(shape) != 2 or end - start != math.prod(shape) * item_size:
+        if (
+            len(shape) != 2
+            or not all(type(n) is int and n >= 0 for n in (*shape, start, end))
+            or not 0 <= start <= end <= len(self._mapping) - self._data_start
+            or end - start != math.prod(shape) * np_dtype.itemsize
+        ):
             raise ValueError(f"Invalid sparse PLE tensor layout for {key}")
+        return shape, dtype, np_dtype, self._data_start + start, shape[1] * np_dtype.itemsize
+
+    def _rows_np_owned(self, layout, rows, fully_seen=None):
+        shape, dtype, np_dtype, offset, row_bytes = layout
         row_indices = np.asarray(rows, dtype=np.intp)
         if row_indices.size == 0:
             return np.empty((0, shape[1]), dtype=np_dtype), dtype
@@ -3502,16 +3511,14 @@ class _SafeTensorMMap:
         if row_indices.size > _PLE_POOL_PREFETCH_ROWS:
             if fully_seen is None:
                 fully_seen = self._prefetch_missing_pages(
-                    row_indices,
-                    self._data_start + start,
-                    shape[1] * item_size,
+                    row_indices, offset, row_bytes
                 )
             gather_start = time.perf_counter() if fully_seen else None
         view = np.ndarray(
             shape,
             dtype=np_dtype,
             buffer=self._mapping,
-            offset=self._data_start + start,
+            offset=offset,
         )
         # Integer-array indexing already copies the selected rows out of mmap.
         copied = view[row_indices]
@@ -3542,10 +3549,8 @@ class _SafeTensorMMap:
         with self._resource_lock:
             if self._mapping is None or self._file is None:
                 raise RuntimeError("SSD-backed Qwen4 PLE reader is closed")
-            entry = self._header[key]
-            start, end = entry["data_offsets"]
-            row_bytes = (end - start) // entry["shape"][0]
-            offsets = self._data_start + start + np.asarray(rows, np.int64) * row_bytes
+            _, _, _, offset, row_bytes = self._row_layout(key)
+            offsets = offset + np.asarray(rows, np.int64) * row_bytes
             pages = offsets // _PLE_PAGE_SIZE * _PLE_PAGE_SIZE
             for page, row_end in zip(pages.tolist(), (offsets + row_bytes).tolist()):
                 self._mapping.madvise(mmap.MADV_WILLNEED, page, row_end - page)

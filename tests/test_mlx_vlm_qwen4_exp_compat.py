@@ -2031,15 +2031,21 @@ def test_disk_backed_ple_advises_a_decode_tokens_pages_before_copying(tmp_path):
             return super().madvise(option, start, length)
 
     reader = next(iter(embedding._readers.values()))
-    copy_rows = reader._rows_np_owned
+    copy_rows = reader.rows_np
+    copy_affine = reader.affine_rows_np
 
-    def rows_np(key, rows, *args):
+    def rows_np(key, rows):
         events.append(("copy", key, int(rows[0])))
-        return copy_rows(key, rows, *args)
+        return copy_rows(key, rows)
+
+    def affine_rows_np(keys, rows):
+        events.append(("affine", tuple(keys), int(rows[0])))
+        return copy_affine(keys, rows)
 
     reader._mapping.close()
     reader._mapping = RecordingMap(reader._file.fileno(), 0, access=mmap.ACCESS_READ)
-    reader._rows_np_owned = rows_np
+    reader.rows_np = rows_np
+    reader.affine_rows_np = affine_rows_np
 
     # One decode token: a row in each of the four shards.
     indices = mx.array([[5, 2048 + 900, 2 * 2048 + 2047, 3 * 2048 + 1500]], dtype=mx.int32)
@@ -2059,7 +2065,7 @@ def test_disk_backed_ple_advises_a_decode_tokens_pages_before_copying(tmp_path):
 
     events.clear()
     embedding(mx.array([list(range(ple._PLE_POOL_PREFETCH_ROWS + 1))], dtype=mx.int32))
-    assert [event[0] for event in events] == ["copy"] * 3
+    assert [event[0] for event in events] == ["affine"]
     embedding.close()
 
 

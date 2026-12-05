@@ -193,7 +193,7 @@ class RuntimePLEForkTests(unittest.TestCase):
             self.reader._prefetch_missing_pages(pages, 0, NS["_PLE_PAGE_SIZE"])
         self.assertFalse(any(self.reader._seen_pages))
 
-    def test_affine_shard_prefetch_batches_one_reader_and_preserves_rows(self):
+    def affine_fixture(self):
         keys = ("weight", "scales", "biases")
         arrays = [np.arange(32768, dtype=dtype).reshape(64, 512) + i
                   for i, dtype in enumerate((np.uint32, np.float16, np.float16))]
@@ -207,8 +207,12 @@ class RuntimePLEForkTests(unittest.TestCase):
         path = self.path.with_name("affine.safetensors")
         path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + b"".join(a.tobytes() for a in arrays))
         rows = np.array([63, 2, 3, 5, 11, 19, 2, 31, 48, 0])
-        plan = (np.zeros_like(rows), rows, [0], [(*keys, 4, 32)], range(3), {}, 4, 32)
         expected = [a[rows].tobytes() for a in arrays]
+        return path, keys, rows, expected
+
+    def test_affine_shard_prefetch_batches_one_reader_and_preserves_rows(self):
+        path, keys, rows, expected = self.affine_fixture()
+        plan = (np.zeros_like(rows), rows, [0], [(*keys, 4, 32)], range(3), {}, 4, 32)
         for split in (False, True):
             with self.subTest(split=split):
                 reader = NS["_SafeTensorMMap"](path)
@@ -228,6 +232,79 @@ class RuntimePLEForkTests(unittest.TestCase):
                     reader.close()
                     if split:
                         second.close()
+
+    def test_invalid_affine_layout_fails_before_planning_or_reading_pages(self):
+        path, keys, rows, _ = self.affine_fixture()
+        reader = NS["_SafeTensorMMap"](path)
+        self.addCleanup(reader.close)
+        last = reader._header[keys[-1]]
+        start, end = last["data_offsets"]
+        for invalid in (
+            {"shape": [64 * 512]},
+            {"data_offsets": [start, end - 1]},
+            {"data_offsets": [start + 1, end + 1]},
+            {"data_offsets": [-1, end - start - 1]},
+        ):
+            with (
+                self.subTest(invalid=invalid),
+                patch.dict(last, invalid),
+                patch.object(reader, "_row_pages") as pages,
+                patch.object(reader, "_touch_pages") as touch,
+            ):
+                for call, args in (
+                    (reader.affine_rows_np, (keys, rows)),
+                    (reader.rows_np, (keys[-1], rows)),
+                    (reader.advise_rows, (keys[-1], rows[:1])),
+                ):
+                    with self.assertRaisesRegex(ValueError, "Invalid sparse PLE tensor layout for biases"):
+                        call(*args)
+                pages.assert_not_called()
+                touch.assert_not_called()
+                self.assertFalse(any(reader._seen_pages))
+
+    def test_failed_affine_batch_leaves_all_families_available_to_retry(self):
+        path, keys, rows, expected = self.affine_fixture()
+        reader = NS["_SafeTensorMMap"](path)
+        self.addCleanup(reader.close)
+        with patch.object(reader, "_touch_pages", wraps=reader._touch_pages) as touch:
+            with (
+                patch.object(os, "pread", side_effect=OSError("injected affine read failure")),
+                self.assertRaisesRegex(OSError, "injected affine read failure"),
+            ):
+                reader.affine_rows_np(keys, rows)
+            self.assertFalse(any(reader._seen_pages))
+            copies = reader.affine_rows_np(keys, rows)
+            self.assertEqual([array.tobytes() for array, _ in copies], expected)
+            self.assertEqual(touch.call_count, 2)
+            np.testing.assert_array_equal(touch.call_args_list[0].args[0], touch.call_args_list[1].args[0])
+
+    def test_affine_rearm_refills_remaining_families_like_separate_copies(self):
+        path, keys, rows, expected = self.affine_fixture()
+        observations = []
+        for grouped in (False, True):
+            reader = NS["_SafeTensorMMap"](path)
+            self.addCleanup(reader.close)
+            def gather():
+                if grouped:
+                    return reader.affine_rows_np(keys, rows)
+                return [reader.rows_np(key, rows) for key in keys]
+
+            gather()
+            reader._last_rearm = -float("inf")
+            rearm = reader._rearm_if_slow
+            with (
+                patch.object(reader, "_rearm_if_slow", side_effect=lambda _, n: rearm(1.0, n)),
+                patch.object(reader, "_touch_pages", wraps=reader._touch_pages) as touch,
+            ):
+                copies = gather()
+                self.assertEqual([array.tobytes() for array, _ in copies], expected)
+                self.assertEqual(reader._rearm_count, 1)
+                self.assertEqual(touch.call_count, 2)
+                observations.append((
+                    [call.args[0].tolist() for call in touch.call_args_list],
+                    bytes(reader._seen_pages),
+                ))
+        self.assertEqual(observations[0], observations[1])
 
     def embedding(self):
         e = object.__new__(NS["DiskBackedShardedEmbedding"])
