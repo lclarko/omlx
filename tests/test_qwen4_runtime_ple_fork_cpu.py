@@ -15,6 +15,7 @@ import time
 import types
 import unittest
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError, wait
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -193,7 +194,7 @@ class RuntimePLEForkTests(unittest.TestCase):
             self.reader._prefetch_missing_pages(pages, 0, NS["_PLE_PAGE_SIZE"])
         self.assertFalse(any(self.reader._seen_pages))
 
-    def affine_fixture(self):
+    def affine_fixture(self, **bias_header):
         keys = ("weight", "scales", "biases")
         arrays = [np.arange(32768, dtype=dtype).reshape(64, 512) + i
                   for i, dtype in enumerate((np.uint32, np.float16, np.float16))]
@@ -203,6 +204,7 @@ class RuntimePLEForkTests(unittest.TestCase):
             header[key] = {"shape": list(a.shape), "dtype": dtype,
                            "data_offsets": [offset, offset + a.nbytes]}
             offset += a.nbytes
+        header["biases"].update(bias_header)
         encoded = json.dumps(header).encode()
         path = self.path.with_name("affine.safetensors")
         path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + b"".join(a.tobytes() for a in arrays))
@@ -234,20 +236,17 @@ class RuntimePLEForkTests(unittest.TestCase):
                         second.close()
 
     def test_invalid_affine_layout_fails_before_planning_or_reading_pages(self):
-        path, keys, rows, _ = self.affine_fixture()
-        reader = NS["_SafeTensorMMap"](path)
-        self.addCleanup(reader.close)
-        last = reader._header[keys[-1]]
-        start, end = last["data_offsets"]
+        bias_bytes = 64 * 512 * np.dtype("<f2").itemsize
         for invalid in (
             {"shape": [64 * 512]},
-            {"data_offsets": [start, end - 1]},
-            {"data_offsets": [start + 1, end + 1]},
-            {"data_offsets": [-1, end - start - 1]},
+            {"data_offsets": [0, bias_bytes - 1]},
+            {"data_offsets": [2**30, 2**30 + bias_bytes]},
+            {"data_offsets": [-1, bias_bytes - 1]},
         ):
+            path, keys, rows, _ = self.affine_fixture(**invalid)
             with (
                 self.subTest(invalid=invalid),
-                patch.dict(last, invalid),
+                closing(NS["_SafeTensorMMap"](path)) as reader,
                 patch.object(reader, "_row_pages") as pages,
                 patch.object(reader, "_touch_pages") as touch,
             ):
@@ -261,6 +260,20 @@ class RuntimePLEForkTests(unittest.TestCase):
                 pages.assert_not_called()
                 touch.assert_not_called()
                 self.assertFalse(any(reader._seen_pages))
+
+    def test_row_layout_validates_once_across_advice_copy_and_affine_reads(self):
+        path, keys, rows, expected = self.affine_fixture()
+        with (
+            closing(NS["_SafeTensorMMap"](path)) as reader,
+            patch.object(reader, "_ROW_DTYPES", wraps=reader._ROW_DTYPES) as dtypes,
+        ):
+            reader.advise_rows(keys[0], rows[:1])
+            reader.rows_np(keys[0], rows[:1])
+            self.assertEqual(dtypes.get.call_count, 1)
+            for _ in range(2):
+                copies = reader.affine_rows_np(keys, rows)
+                self.assertEqual([array.tobytes() for array, _ in copies], expected)
+            self.assertEqual(dtypes.get.call_count, len(keys))
 
     def test_failed_affine_batch_leaves_all_families_available_to_retry(self):
         path, keys, rows, expected = self.affine_fixture()

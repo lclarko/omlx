@@ -3413,6 +3413,7 @@ class _SafeTensorMMap:
         _ple_require_owner()
         self._owner_pid = os.getpid()
         self._resource_lock = Lock()
+        self._row_layouts = {}
         self.path = path
         self._file = None
         self._mapping = None
@@ -3486,6 +3487,10 @@ class _SafeTensorMMap:
             return copies
 
     def _row_layout(self, key):
+        # The mapped header is immutable; keep only geometry for requested tensors.
+        layout = self._row_layouts.get(key)
+        if layout is not None:
+            return layout
         entry = self._header[key]
         shape = tuple(entry["shape"])
         start, end = entry["data_offsets"]
@@ -3500,7 +3505,9 @@ class _SafeTensorMMap:
             or end - start != math.prod(shape) * np_dtype.itemsize
         ):
             raise ValueError(f"Invalid sparse PLE tensor layout for {key}")
-        return shape, dtype, np_dtype, self._data_start + start, shape[1] * np_dtype.itemsize
+        layout = (shape, dtype, np_dtype, self._data_start + start, shape[1] * np_dtype.itemsize)
+        self._row_layouts[key] = layout
+        return layout
 
     def _rows_np_owned(self, layout, rows, fully_seen=None):
         shape, dtype, np_dtype, offset, row_bytes = layout
