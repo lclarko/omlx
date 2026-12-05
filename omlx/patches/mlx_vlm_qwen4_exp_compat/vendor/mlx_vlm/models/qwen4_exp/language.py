@@ -3449,7 +3449,36 @@ class _SafeTensorMMap:
                 raise RuntimeError("SSD-backed Qwen4 PLE reader is closed")
             return self._rows_np_owned(key, rows)
 
-    def _rows_np_owned(self, key, rows):
+    def affine_rows_np(self, keys, rows):
+        """Copy one shard's three affine families after one page-read batch."""
+        self._require_owner()
+        with self._resource_lock:
+            if self._mapping is None or self._file is None:
+                raise RuntimeError("SSD-backed Qwen4 PLE reader is closed")
+            bitmap = self._seen_pages
+            seen = np.frombuffer(bitmap, dtype=np.uint8)
+            family_pages = []
+            for key in keys:
+                entry = self._header[key]
+                start, end = entry["data_offsets"]
+                row_bytes = (end - start) // entry["shape"][0]
+                family_pages.append(self._row_pages(rows, self._data_start + start, row_bytes))
+            pages = np.unique(np.concatenate(family_pages))
+            fresh = pages[seen[pages] == 0]
+            if fresh.size:
+                self._touch_pages(fresh)
+
+            copies = []
+            for key, pages in zip(keys, family_pages):
+                # A slow warm copy can rearm the bitmap between families.
+                fully_seen = None
+                if self._seen_pages is bitmap:
+                    fully_seen = bool(seen[pages].all())
+                    seen[pages] = 1
+                copies.append(self._rows_np_owned(key, rows, fully_seen))
+            return copies
+
+    def _rows_np_owned(self, key, rows, fully_seen=None):
         entry = self._header[key]
         shape = tuple(entry["shape"])
         start, end = entry["data_offsets"]
@@ -3471,11 +3500,12 @@ class _SafeTensorMMap:
             return np.empty((0, shape[1]), dtype=np_dtype), dtype
         gather_start = None
         if row_indices.size > _PLE_POOL_PREFETCH_ROWS:
-            fully_seen = self._prefetch_missing_pages(
-                row_indices,
-                self._data_start + start,
-                shape[1] * item_size,
-            )
+            if fully_seen is None:
+                fully_seen = self._prefetch_missing_pages(
+                    row_indices,
+                    self._data_start + start,
+                    shape[1] * item_size,
+                )
             gather_start = time.perf_counter() if fully_seen else None
         view = np.ndarray(
             shape,
@@ -3520,19 +3550,26 @@ class _SafeTensorMMap:
             for page, row_end in zip(pages.tolist(), (offsets + row_bytes).tolist()):
                 self._mapping.madvise(mmap.MADV_WILLNEED, page, row_end - page)
 
+    @staticmethod
+    def _row_pages(row_indices, base_offset, row_bytes):
+        offsets = base_offset + row_indices * row_bytes
+        return np.concatenate(
+            (offsets // _PLE_PAGE_SIZE, (offsets + row_bytes - 1) // _PLE_PAGE_SIZE)
+        )
+
     def _prefetch_missing_pages(self, row_indices, base_offset, row_bytes) -> bool:
         """Prefetch unmarked pages; return whether all were already marked."""
         self._require_owner()
-        offsets = base_offset + row_indices * row_bytes
-        needed_pages = np.unique(
-            np.concatenate(
-                (offsets // _PLE_PAGE_SIZE, (offsets + row_bytes - 1) // _PLE_PAGE_SIZE)
-            )
-        )
+        needed_pages = np.unique(self._row_pages(row_indices, base_offset, row_bytes))
         seen = np.frombuffer(self._seen_pages, dtype=np.uint8)
         fresh = needed_pages[seen[needed_pages] == 0]
         if fresh.size == 0:
             return True
+        self._touch_pages(fresh)
+        seen[fresh] = 1
+        return False
+
+    def _touch_pages(self, fresh):
         fd = self._file.fileno()
 
         def touch(pages) -> None:
@@ -3560,8 +3597,6 @@ class _SafeTensorMMap:
                 future.result()
         finally:
             wait(futures)
-        seen[fresh] = 1
-        return False
 
     def _rearm_if_slow(self, elapsed: float, row_count: int) -> None:
         """Allow another prefetch after a slow gather, at most once per interval."""
@@ -3805,9 +3840,16 @@ class DiskBackedShardedEmbedding(nn.Module):
                     self._tensor_readers[key].advise_rows(key, rows)
         buffers: dict[int, np.ndarray] = {}
         for positions, rows, spec in slices:
-            for family in families:
-                key = spec[family]
-                copied, _ = self._tensor_readers[key].rows_np(key, rows)
+            reader = self._tensor_readers[spec[0]]
+            if (
+                rows.size > _PLE_POOL_PREFETCH_ROWS
+                and len(families) == 3
+                and reader is self._tensor_readers[spec[1]] is self._tensor_readers[spec[2]]
+            ):
+                copies = reader.affine_rows_np(spec[:3], rows)
+            else:
+                copies = (self._tensor_readers[spec[i]].rows_np(spec[i], rows) for i in families)
+            for family, (copied, _) in zip(families, copies):
                 buffer = buffers.get(family)
                 if buffer is None:
                     buffer = np.empty((host.size, copied.shape[1]), dtype=copied.dtype)

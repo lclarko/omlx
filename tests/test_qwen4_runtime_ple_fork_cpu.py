@@ -193,6 +193,42 @@ class RuntimePLEForkTests(unittest.TestCase):
             self.reader._prefetch_missing_pages(pages, 0, NS["_PLE_PAGE_SIZE"])
         self.assertFalse(any(self.reader._seen_pages))
 
+    def test_affine_shard_prefetch_batches_one_reader_and_preserves_rows(self):
+        keys = ("weight", "scales", "biases")
+        arrays = [np.arange(32768, dtype=dtype).reshape(64, 512) + i
+                  for i, dtype in enumerate((np.uint32, np.float16, np.float16))]
+        header = {}
+        offset = 0
+        for key, a, dtype in zip(keys, arrays, ("U32", "F16", "F16")):
+            header[key] = {"shape": list(a.shape), "dtype": dtype,
+                           "data_offsets": [offset, offset + a.nbytes]}
+            offset += a.nbytes
+        encoded = json.dumps(header).encode()
+        path = self.path.with_name("affine.safetensors")
+        path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + b"".join(a.tobytes() for a in arrays))
+        rows = np.array([63, 2, 3, 5, 11, 19, 2, 31, 48, 0])
+        plan = (np.zeros_like(rows), rows, [0], [(*keys, 4, 32)], range(3), {}, 4, 32)
+        expected = [a[rows].tobytes() for a in arrays]
+        for split in (False, True):
+            with self.subTest(split=split):
+                reader = NS["_SafeTensorMMap"](path)
+                second = NS["_SafeTensorMMap"](path) if split else reader
+                try:
+                    e = types.SimpleNamespace(_tensor_readers=dict(zip(keys, (reader, reader, second))))
+                    assemble = NS["DiskBackedShardedEmbedding"]._assemble
+                    with patch.dict(NS, {"wait": MagicMock(wraps=wait)}) as env:
+                        copies = assemble(e, rows, plan)
+                        self.assertEqual([copies[i].tobytes() for i in range(3)], expected)
+                        self.assertEqual(env["wait"].call_count, 3 if split else 1)
+                        env["wait"].reset_mock()
+                        copies = assemble(e, rows, plan)
+                        self.assertEqual([copies[i].tobytes() for i in range(3)], expected)
+                        env["wait"].assert_not_called()
+                finally:
+                    reader.close()
+                    if split:
+                        second.close()
+
     def embedding(self):
         e = object.__new__(NS["DiskBackedShardedEmbedding"])
         e._owner_pid = os.getpid()
